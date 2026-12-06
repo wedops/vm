@@ -1,0 +1,473 @@
+#!/usr/bin/env bash
+#
+# ubuntu — provision a fresh Ubuntu 24.04 VM as a wedops Dokku host.
+#
+# The VM counterpart to `laptop/mac`: one idempotent pass that installs the
+# system dependencies, hardens the box, swaps in a post-quantum OpenSSH, installs
+# Dokku, and wires up the disk housekeeping. Safe to re-run — every step checks
+# before it acts, so on a configured host it's a near no-op.
+#
+# Run via the install entrypoint, which fetches this repo first:
+#   curl -fsSL https://weddingoperatingsystems.com/vm.sh | bash
+#
+# Tailored to the wedops stack: Dokku + nginx + Let's Encrypt, Postgres and
+# Redis as Dokku services, apps deployed by git push. No Kubernetes, no Compose.
+#
+# Tunables (env vars, all optional):
+#   DOKKU_TAG           Dokku version to install       (default v0.38.5)
+#   LETSENCRYPT_EMAIL   ACME registration address      (default hello@peterbsmith.com)
+#   SWAP_SIZE           Swap file size, e.g. 4G        (default: 2× RAM, capped at 4G)
+#   SSH_PORT            Port sshd listens on and the firewall opens (default 22)
+#   OPENSSH_VERSION     Portable OpenSSH to build       (default 10.6p2; bump with OPENSSH_SHA256)
+#   OPENSSH_SHA256      SHA-256 of that release tarball
+
+set -euo pipefail
+
+DOKKU_TAG="${DOKKU_TAG:-v0.38.5}"
+LETSENCRYPT_EMAIL="${LETSENCRYPT_EMAIL:-hello@peterbsmith.com}"
+SSH_PORT="${SSH_PORT:-22}"
+OPENSSH_VERSION="${OPENSSH_VERSION:-10.6p2}"
+OPENSSH_SHA256="${OPENSSH_SHA256:-9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b}"
+# Damien Miller's release-signing key — every portable OpenSSH tarball is signed with it.
+OPENSSH_SIGNING_KEY="7168B983815A5EEF59A4ADFD2A3F414E736060BA"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+fancy_echo() {
+  local fmt="$1"; shift
+  # shellcheck disable=SC2059
+  printf "\n\033[1;34m==>\033[0m \033[1m$fmt\033[0m\n" "$@"
+}
+
+cd "$(dirname "$0")"
+REPO_ROOT="$(pwd)"
+FILES="$REPO_ROOT/files"
+
+# ---------------------------------------------------------------------------
+# 0. Preflight
+# ---------------------------------------------------------------------------
+
+if [ "$(uname -s)" != "Linux" ] || ! grep -qi ubuntu /etc/os-release 2>/dev/null; then
+  echo "This script targets Ubuntu (24.04 LTS)." >&2
+  exit 1
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Run as root: sudo ./server" >&2
+  exit 1
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+
+# ---------------------------------------------------------------------------
+# 1. System dependencies (Aptfile)
+# ---------------------------------------------------------------------------
+
+fancy_echo "Updating apt and installing system dependencies from Aptfile…"
+apt-get update -qq
+# One package per line; strip comments and blanks, take the first field.
+PACKAGES="$(grep -vE '^\s*(#|$)' "$REPO_ROOT/Aptfile" | awk '{print $1}' | tr '\n' ' ')"
+# shellcheck disable=SC2086
+apt-get install -y -qq $PACKAGES
+apt-get upgrade -y -qq
+
+# ---------------------------------------------------------------------------
+# 2. Swap
+# ---------------------------------------------------------------------------
+#
+# The 1 GB droplets these apps run on cannot complete a herokuish Node build
+# without swap — npm install gets OOM-killed halfway through. Default to 2× RAM
+# capped at 4G. Skipped entirely if any swap is already active, so we never
+# stack a second swap file on top of an existing one.
+
+if [ -z "$(swapon --show --noheadings 2>/dev/null)" ]; then
+  RAM_MB="$(free -m | awk '/^Mem:/{print $2}')"
+  DEFAULT_MB=$(( RAM_MB * 2 ))
+  [ "$DEFAULT_MB" -gt 4096 ] && DEFAULT_MB=4096
+  SIZE="${SWAP_SIZE:-${DEFAULT_MB}M}"
+
+  fancy_echo "Creating %s swap file at /swapfile…" "$SIZE"
+  fallocate -l "$SIZE" /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile >/dev/null
+  swapon /swapfile
+  grep -qF '/swapfile' /etc/fstab || printf '/swapfile none swap sw 0 0\n' >> /etc/fstab
+  # Builds are bursty; favour keeping the working set in RAM.
+  sysctl -qw vm.swappiness=10
+  grep -qF 'vm.swappiness' /etc/sysctl.conf || printf 'vm.swappiness=10\n' >> /etc/sysctl.conf
+else
+  fancy_echo "Swap already active — skipping (%s)." "$(swapon --show=NAME,SIZE --noheadings | tr '\n' ' ')"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. SSH hardening
+# ---------------------------------------------------------------------------
+#
+# A public droplet takes thousands of credential-stuffing attempts a day. Keys
+# only, no passwords. Root logins stay allowed but key-only (prohibit-password)
+# because the deploy scripts ssh in as root to run `dokku ps:rebuild`.
+#
+# A drop-in rather than an edit to sshd_config, so a package upgrade can't
+# clobber it and re-running this script can't duplicate directives.
+#
+# Step 3b replaces Ubuntu's sshd with a post-quantum build that has its own
+# config, so this drop-in is the fallback: it keeps the box hardened if that
+# build is ever rolled back.
+
+fancy_echo "Hardening SSH (keys only, root key-only)…"
+mkdir -p /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/99-wedops.conf <<'EOF'
+# Managed by wedops/vm — edits here will be overwritten on re-provision.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+EOF
+
+if /usr/sbin/sshd -t 2>/dev/null; then
+  systemctl try-reload-or-restart ssh.service
+else
+  echo "sshd config test FAILED — leaving the running config alone." >&2
+  rm -f /etc/ssh/sshd_config.d/99-wedops.conf
+fi
+
+# ---------------------------------------------------------------------------
+# 3b. Post-quantum OpenSSH
+# ---------------------------------------------------------------------------
+#
+# Ubuntu 24.04 ships OpenSSH 9.6, which has no post-quantum signatures and no
+# ML-KEM. OpenSSH 10.6 has both: ML-KEM hybrid key exchange (so recorded traffic
+# can't be decrypted later) and ssh-mldsa44-ed25519 keys (hybrid ML-DSA/Ed25519
+# signatures). No distro packages it, so build the signed release from source
+# into /opt/openssh-<version>, point /opt/openssh at it, and have ssh.service run
+# it through a systemd drop-in.
+#
+# Not patched by apt: an OpenSSH security release means bumping OPENSSH_VERSION
+# and OPENSSH_SHA256 and re-running this script.
+#
+# The cutover logs in to itself over the new daemon with a throwaway ML-DSA key
+# (forcing ML-KEM key exchange and the ML-DSA host key) and rolls back to
+# Ubuntu's sshd on any failure. The provisioning session survives the restart:
+# ssh.service uses KillMode=process, so only the listener is replaced.
+
+OPENSSH_PREFIX="/opt/openssh-$OPENSSH_VERSION"
+SSH_DROPIN=/etc/systemd/system/ssh.service.d/10-openssh-pq.conf
+
+if [ -x "$OPENSSH_PREFIX/sbin/sshd" ]; then
+  fancy_echo "OpenSSH %s already built — skipping the build." "$OPENSSH_VERSION"
+else
+  fancy_echo "Building OpenSSH %s from source (a few minutes on one vCPU)…" "$OPENSSH_VERSION"
+  BUILD_DIR="$(mktemp -d)"
+  (
+    cd "$BUILD_DIR"
+    BASE="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH"
+    curl -fsSLO "$BASE/portable/openssh-$OPENSSH_VERSION.tar.gz"
+    curl -fsSLO "$BASE/portable/openssh-$OPENSSH_VERSION.tar.gz.asc"
+    curl -fsSLO "$BASE/RELEASE_KEY.asc"
+
+    echo "$OPENSSH_SHA256  openssh-$OPENSSH_VERSION.tar.gz" | sha256sum -c --quiet -
+
+    export GNUPGHOME="$BUILD_DIR/gnupg"
+    mkdir -m 700 "$GNUPGHOME"
+    gpg --batch --quiet --import RELEASE_KEY.asc 2>/dev/null
+    gpg --batch --status-fd 1 --verify "openssh-$OPENSSH_VERSION.tar.gz.asc" "openssh-$OPENSSH_VERSION.tar.gz" 2>/dev/null \
+      | awk -v k="$OPENSSH_SIGNING_KEY" '$2 == "VALIDSIG" && ($3 == k || $NF == k) { ok = 1 } END { exit !ok }' \
+      || { echo "OpenSSH signature check FAILED — not building." >&2; exit 1; }
+
+    tar -xzf "openssh-$OPENSSH_VERSION.tar.gz"
+    cd "openssh-$OPENSSH_VERSION"
+    ./configure --prefix="$OPENSSH_PREFIX" --sysconfdir=/etc/ssh-pq \
+      --with-pam --with-pam-service=sshd \
+      --with-privsep-user=sshd --with-privsep-path=/run/sshd --with-pid-dir=/run \
+      --with-default-path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      --with-superuser-path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      >/dev/null
+    make -j"$(nproc)" >/dev/null
+    make install-nokeys >/dev/null
+  )
+  rm -rf "$BUILD_DIR"
+fi
+ln -sfn "$OPENSSH_PREFIX" /opt/openssh
+
+# Dokku validates authorized_keys with whichever ssh-keygen is first on PATH;
+# Ubuntu's 9.6 can't parse ML-DSA keys, so `dokku ssh-keys:*` would choke on one.
+ln -sfn /opt/openssh/bin/ssh-keygen /usr/local/bin/ssh-keygen
+
+if [ ! -f /etc/ssh-pq/ssh_host_mldsa44_ed25519_key ]; then
+  fancy_echo "Generating the ML-DSA host key…"
+  /opt/openssh/bin/ssh-keygen -q -t mldsa44-ed25519 -N "" -C "root@$(hostname)" \
+    -f /etc/ssh-pq/ssh_host_mldsa44_ed25519_key
+fi
+
+SSHD_CONFIG_CHANGED=0
+TMP_SSHD_CONFIG="$(mktemp)"
+sed "s/^Port .*/Port $SSH_PORT/" "$FILES/sshd_config" > "$TMP_SSHD_CONFIG"
+if ! cmp -s "$TMP_SSHD_CONFIG" /etc/ssh-pq/sshd_config; then
+  SSHD_CONFIG_CHANGED=1
+  [ -f /etc/ssh-pq/sshd_config ] && cp -p /etc/ssh-pq/sshd_config /etc/ssh-pq/sshd_config.prev
+  install -m 644 "$TMP_SSHD_CONFIG" /etc/ssh-pq/sshd_config
+fi
+rm -f "$TMP_SSHD_CONFIG"
+install -m 755 "$FILES/ssh-pq-rollback" /usr/local/sbin/ssh-pq-rollback
+
+if ! /opt/openssh/sbin/sshd -t -f /etc/ssh-pq/sshd_config; then
+  echo "Post-quantum sshd config test FAILED — leaving the running sshd alone." >&2
+  [ -f /etc/ssh-pq/sshd_config.prev ] && mv /etc/ssh-pq/sshd_config.prev /etc/ssh-pq/sshd_config
+  exit 1
+fi
+
+# Log in to ourselves with a throwaway ML-DSA key, forcing ML-KEM key exchange
+# and the ML-DSA host key, to prove the new daemon actually works end to end.
+sshd_selftest() {
+  local dir rc=0
+  dir="$(mktemp -d)"
+  /opt/openssh/bin/ssh-keygen -q -t mldsa44-ed25519 -N "" -C "wedops-vm-selftest" -f "$dir/key"
+  install -d -m 700 /root/.ssh
+  touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
+  printf 'restrict,from="127.0.0.1,::1" %s\n' "$(cat "$dir/key.pub")" >> /root/.ssh/authorized_keys
+  /opt/openssh/bin/ssh -F /dev/null -i "$dir/key" -p "$SSH_PORT" \
+    -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ConnectTimeout=10 \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -o KexAlgorithms=mlkem768x25519-sha256 -o HostKeyAlgorithms=ssh-mldsa44-ed25519 \
+    root@127.0.0.1 true || rc=$?
+  sed -i '/ wedops-vm-selftest$/d' /root/.ssh/authorized_keys
+  rm -rf "$dir"
+  return "$rc"
+}
+
+running_sshd_exe() {
+  local pid
+  pid="$(systemctl show -p MainPID --value ssh.service 2>/dev/null)"
+  [ -n "$pid" ] && [ "$pid" != 0 ] && readlink -f "/proc/$pid/exe" || true
+}
+
+if cmp -s "$FILES/ssh-service-openssh.conf" "$SSH_DROPIN" \
+   && [ "$(running_sshd_exe)" = "$(readlink -f /opt/openssh/sbin/sshd)" ]; then
+  if [ "$SSHD_CONFIG_CHANGED" = 1 ]; then
+    fancy_echo "Reloading the post-quantum sshd with its updated config…"
+    systemctl reload ssh.service
+  else
+    fancy_echo "Post-quantum sshd already running (%s) — skipping." "$(/opt/openssh/sbin/sshd -V 2>&1 | awk '{print $1}' | tr -d ,)"
+  fi
+else
+  fancy_echo "Switching ssh.service to OpenSSH %s…" "$OPENSSH_VERSION"
+  # Fresh Ubuntu 24.04 images socket-activate sshd. The new daemon binds its own
+  # port, so turn socket activation off (and remember, for the rollback script).
+  if [ "$(systemctl is-enabled ssh.socket 2>/dev/null)" = "enabled" ]; then
+    touch /etc/ssh-pq/.was-socket-activated
+    systemctl disable --now ssh.socket >/dev/null 2>&1
+  fi
+  install -d /etc/systemd/system/ssh.service.d
+  install -m 644 "$FILES/ssh-service-openssh.conf" "$SSH_DROPIN"
+  systemctl daemon-reload
+  systemctl enable ssh.service >/dev/null 2>&1
+  systemctl restart ssh.service
+fi
+
+if sshd_selftest; then
+  fancy_echo "Post-quantum sshd verified (ML-KEM key exchange, ML-DSA host key and login)."
+else
+  echo "Post-quantum sshd self-test FAILED — rolling back to Ubuntu's sshd." >&2
+  /usr/local/sbin/ssh-pq-rollback >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Firewall
+# ---------------------------------------------------------------------------
+#
+# Deny inbound by default; allow SSH (rate-limited) and HTTP/HTTPS.
+#
+# Applied additively rather than via `ufw --force reset`: a reset would drop any
+# rule someone added by hand, and it briefly disables filtering on a live host.
+# `ufw allow` is idempotent, so re-running just reports the rule already exists.
+#
+# The one thing we do remove is Docker's 2375/2376 — the unauthenticated daemon
+# API. Exposing it is remote root. Dokku never needs it; deploys go over SSH.
+# An early Dokku setup opened these, so a host provisioned before this script
+# may still have them.
+
+fancy_echo "Configuring the firewall…"
+ufw default deny incoming >/dev/null
+ufw default allow outgoing >/dev/null
+ufw limit "$SSH_PORT/tcp" comment 'SSH (rate-limited)' >/dev/null
+ufw allow 80/tcp comment 'HTTP' >/dev/null
+ufw allow 443/tcp comment 'HTTPS' >/dev/null
+for port in 2375 2376; do
+  if grep -q "^$port/tcp" <<<"$(ufw status)"; then
+    fancy_echo "Closing Docker API port %s (unauthenticated remote root)…" "$port"
+    ufw delete allow "$port/tcp" >/dev/null 2>&1 || true
+  fi
+done
+ufw --force enable >/dev/null
+ufw status verbose | sed 's/^/    /'
+
+# fail2ban bans repeat offenders outright, which keeps the journal readable.
+# The stock sshd jail can't see OpenSSH 10.x's sshd-session lines (or Ubuntu's
+# ssh.service unit name), so it would never ban anyone; see the file's header.
+install -m 644 "$FILES/fail2ban-sshd.local" /etc/fail2ban/jail.d/sshd-openssh.local
+systemctl enable fail2ban >/dev/null 2>&1 || true
+systemctl restart fail2ban >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# 5. Unattended security upgrades
+# ---------------------------------------------------------------------------
+
+fancy_echo "Enabling unattended security upgrades…"
+cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# 6. Journal size cap
+# ---------------------------------------------------------------------------
+#
+# systemd's journal is unbounded by default and will happily eat several GB of
+# a 25 GB disk — mostly SSH brute-force noise. Cap it. Note this is a *cap*,
+# unlike `journalctl --vacuum-size`, which is a one-shot trim that lets the
+# journal grow straight back afterwards.
+
+fancy_echo "Capping the systemd journal at 200M…"
+mkdir -p /etc/systemd/journald.conf.d
+install -m 644 "$FILES/journald-size-cap.conf" /etc/systemd/journald.conf.d/99-size-cap.conf
+systemctl restart systemd-journald
+journalctl --rotate && journalctl --vacuum-size=200M >/dev/null 2>&1 || true
+
+# Journals left behind by a previous machine-id (droplet rebuild, snapshot
+# restore) are invisible to journald and will never be vacuumed — dead weight.
+MACHINE_ID="$(cat /etc/machine-id)"
+for d in /var/log/journal/*/; do
+  [ -d "$d" ] || continue
+  if [ "$(basename "$d")" != "$MACHINE_ID" ]; then
+    fancy_echo "Removing orphaned journal %s (%s)…" "$(basename "$d")" "$(du -sh "$d" | cut -f1)"
+    rm -rf "$d"
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# 7. Dokku
+# ---------------------------------------------------------------------------
+#
+# The upstream bootstrap installs Docker too. Pinned to a tag rather than
+# tracking latest, so re-provisioning a host doesn't silently jump a major.
+
+if command -v dokku >/dev/null 2>&1; then
+  fancy_echo "Dokku already installed (%s) — skipping." "$(dokku version)"
+else
+  fancy_echo "Installing Dokku %s (this also installs Docker)…" "$DOKKU_TAG"
+  wget -qNP /tmp "https://dokku.com/install/$DOKKU_TAG/bootstrap.sh"
+  DOKKU_TAG="$DOKKU_TAG" bash /tmp/bootstrap.sh
+fi
+
+# Keep app containers running while dockerd itself restarts (unattended-upgrades
+# restarts it when a docker-ce update lands). Merged into daemon.json rather than
+# overwriting it; live-restore is reloadable, so no container restart.
+DAEMON_JSON=/etc/docker/daemon.json
+if [ "$(jq -r '."live-restore"' "$DAEMON_JSON" 2>/dev/null)" != "true" ]; then
+  fancy_echo "Enabling Docker live-restore…"
+  TMP_JSON="$(mktemp)"
+  if [ -s "$DAEMON_JSON" ]; then jq '. + {"live-restore": true}' "$DAEMON_JSON" > "$TMP_JSON"
+  else printf '{\n  "live-restore": true\n}\n' > "$TMP_JSON"; fi
+  install -D -m 644 "$TMP_JSON" "$DAEMON_JSON"
+  rm -f "$TMP_JSON"
+  systemctl reload docker
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Dokku plugins
+# ---------------------------------------------------------------------------
+#
+# The three every wedops host needs: Postgres and Redis as managed services,
+# Let's Encrypt for TLS. Plugin installs are not idempotent — they fail on a
+# second run — so each is guarded.
+
+install_dokku_plugin() {
+  local name="$1" url="$2"
+  if grep -qx "$name" <<<"$(dokku plugin:list | awk '{print $1}')"; then
+    fancy_echo "Dokku plugin '%s' already installed — skipping." "$name"
+  else
+    fancy_echo "Installing Dokku plugin '%s'…" "$name"
+    dokku plugin:install "$url" "$name"
+  fi
+}
+
+install_dokku_plugin postgres    https://github.com/dokku/dokku-postgres.git
+install_dokku_plugin redis       https://github.com/dokku/dokku-redis.git
+install_dokku_plugin letsencrypt https://github.com/dokku/dokku-letsencrypt.git
+
+fancy_echo "Configuring Let's Encrypt (%s)…" "$LETSENCRYPT_EMAIL"
+dokku letsencrypt:set --global email "$LETSENCRYPT_EMAIL"
+# Nightly auto-renew. --add is idempotent (it rewrites the dokku crontab).
+dokku letsencrypt:cron-job --add
+
+# ---------------------------------------------------------------------------
+# 9. Disk housekeeping
+# ---------------------------------------------------------------------------
+#
+# A Dokku host fills its disk with dead build cache and superseded app images —
+# this is the single most common way one of these boxes falls over. Three
+# pieces, deliberately layered:
+#
+#   cleanup              the heavy pass (containers, journal, Docker, snap, apt)
+#   disk-cleanup.timer   runs it nightly at 04:00
+#   post-deploy plugin   runs a *light* prune after every deploy, and escalates
+#                        to the heavy pass only when the disk is above 80%
+#
+# The post-deploy hook stays light on purpose: the heavy pass drops the
+# herokuish build cache, and doing that after every deploy would make every
+# deploy a cold build.
+
+fancy_echo "Installing the cleanup script and its schedule…"
+install -m 755 "$FILES/cleanup" /usr/local/bin/cleanup
+
+install -m 644 "$FILES/disk-cleanup.service" /etc/systemd/system/disk-cleanup.service
+install -m 644 "$FILES/disk-cleanup.timer"   /etc/systemd/system/disk-cleanup.timer
+systemctl daemon-reload
+systemctl enable --now disk-cleanup.timer >/dev/null
+
+PLUGIN_DIR=/var/lib/dokku/plugins/available/disk-cleanup
+mkdir -p "$PLUGIN_DIR"
+install -m 644 "$FILES/dokku-plugin-disk-cleanup/plugin.toml"  "$PLUGIN_DIR/plugin.toml"
+install -m 755 "$FILES/dokku-plugin-disk-cleanup/post-deploy"  "$PLUGIN_DIR/post-deploy"
+chown -R dokku:dokku "$PLUGIN_DIR"
+ln -sfn "$PLUGIN_DIR" /var/lib/dokku/plugins/enabled/disk-cleanup
+dokku plugin:install >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# Done
+# ---------------------------------------------------------------------------
+
+cat <<EOF
+
+  ✅ Host provisioned — Dokku $(dokku version | awk '{print $3}'), $(/opt/openssh/sbin/sshd -V 2>&1 | awk '{print $1}' | tr -d ,), disk housekeeping armed.
+
+     Disk:  $(df -h / | awk 'NR==2{print $3" / "$2" ("$5" used)"}')
+     Swap:  $(free -h | awk '/^Swap:/{print $2}')
+     Next cleanup: $(systemctl list-timers disk-cleanup.timer --no-pager | awk 'NR==2{print $1, $2, $3}')
+
+  Host keys (check these on your first connection):
+$(for k in /etc/ssh-pq/ssh_host_mldsa44_ed25519_key /etc/ssh/ssh_host_ed25519_key; do /opt/openssh/bin/ssh-keygen -lf "$k.pub" | awk '{print "      "$NF, $2}'; done)
+
+  Add your deploy key (Ed25519, or ssh-mldsa44-ed25519 from an OpenSSH 10.6+ client), then create an app:
+
+      dokku ssh-keys:add <name> < key.pub
+
+      dokku apps:create myapp
+      dokku postgres:create myapp-db && dokku postgres:link myapp-db myapp
+      dokku domains:set myapp app.example.com
+      dokku letsencrypt:enable myapp
+
+  Then from your laptop:
+
+      git remote add dokku dokku@<host>:myapp
+      git push dokku main
+
+  Housekeeping runs itself: nightly at 04:00, plus a light prune after every
+  deploy that escalates if the disk goes over 80%. Force a pass any time with:
+
+      cleanup
+
+EOF

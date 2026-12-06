@@ -1,0 +1,42 @@
+#!/bin/bash
+echo "=== Disk Cleanup ==="
+echo "Before:"
+df -h / | tail -1 | awk '{print "  Used: " $3 " / " $2 " (" $5 ")"}'
+echo ""
+
+echo "Removing stale Dokku containers..."
+# Find containers on old images (not matching current dokku/* tags)
+for app in $(dokku apps:list 2>/dev/null | tail -n +2); do
+  current_image=$(docker inspect --format '{{.Image}}' "$app.web.1" 2>/dev/null)
+  if [ -n "$current_image" ]; then
+    docker ps -q --filter "label=com.dokku.app-name=$app" | while read cid; do
+      cimage=$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null)
+      cname=$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||')
+      if [ "$cimage" != "$current_image" ] && [ "$cname" != "$app.web.1" ]; then
+        echo "  Stopping stale container: $cname"
+        docker stop "$cid" >/dev/null 2>&1
+        docker rm "$cid" >/dev/null 2>&1
+      fi
+    done
+  fi
+done
+echo "Done"
+
+echo "Trimming journal logs..."
+journalctl --vacuum-size=200M 2>&1 | tail -1
+
+echo "Pruning Docker..."
+docker system prune -af --volumes 2>&1 | tail -1
+
+echo "Removing old snap revisions..."
+snap list --all | awk '/disabled/{print $1, $3}' | while read name rev; do
+  snap remove "$name" --revision="$rev" 2>/dev/null
+done
+echo "Done"
+
+echo "Clearing apt cache..."
+apt clean
+
+echo ""
+echo "After:"
+df -h / | tail -1 | awk '{print "  Used: " $3 " / " $2 " (" $5 ")"}'

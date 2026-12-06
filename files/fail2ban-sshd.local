@@ -1,0 +1,12 @@
+# Installed by wedops/vm as /etc/fail2ban/jail.d/sshd-openssh.local.
+#
+# Ubuntu runs sshd as ssh.service, and OpenSSH 10.x (the post-quantum build in
+# /opt/openssh) logs auth failures from sshd-session / sshd-auth, not sshd.
+# fail2ban 1.0's stock sshd filter watches _SYSTEMD_UNIT=sshd.service +
+# _COMM=sshd for a daemon named "sshd", so it sees none of them and never bans.
+# This matches ssh.service and all three names (also right for the distro
+# sshd after ssh-pq-rollback).
+[sshd]
+enabled = true
+backend = systemd
+filter  = sshd[journalmatch="_SYSTEMD_UNIT=ssh.service", _daemon="sshd(?:-session|-auth)?"]

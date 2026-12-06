@@ -1,0 +1,28 @@
+# Managed by wedops/vm — installed to /etc/ssh-pq/sshd_config; edits here are overwritten on re-provision.
+#
+# Read by the source-built OpenSSH in /opt/openssh (see ssh.service drop-in), NOT by
+# Ubuntu's sshd: /etc/ssh/sshd_config and sshd_config.d/ only matter after a rollback
+# (/usr/local/sbin/ssh-pq-rollback).
+
+Port 22
+
+# Post-quantum hybrid host key first. Ed25519/RSA stay so existing known_hosts entries
+# keep verifying; the ECDSA (NIST P-256) host key is deliberately not offered.
+HostKey /etc/ssh-pq/ssh_host_mldsa44_ed25519_key
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# OpenSSH defaults (ML-KEM hybrid key exchange preferred) minus anything on NIST P-256.
+KexAlgorithms -*nistp256*
+PubkeyAcceptedAlgorithms -*nistp256*
+
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+
+AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2
+X11Forwarding no
+PrintMotd no
+AcceptEnv LANG LC_*
+Subsystem sftp /opt/openssh/libexec/sftp-server

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# dokku post-deploy trigger: keep disk usage in check after every deploy.
+#
+# Light by default -- only drops images orphaned by this deploy, so the
+# herokuish build cache survives and the next deploy stays warm.
+# If root is above THRESHOLD, escalate to the full /usr/local/bin/cleanup.
+#
+# Never exits non-zero: a failed prune must not mark a good deploy as failed.
+
+THRESHOLD=80
+
+APP="$1"
+USAGE="$(df --output=pcent / | tail -1 | tr -dc '0-9')"
+
+echo "-----> disk-cleanup ($APP): root filesystem at ${USAGE}%"
+
+# Images unreferenced by any container and older than a day: previous app
+# builds. Keeps the image just deployed and anything from the last 24h.
+docker image prune -af --filter "until=24h" 2>&1 | tail -1 | sed 's/^/       /'
+
+if [ -n "$USAGE" ] && [ "$USAGE" -ge "$THRESHOLD" ]; then
+  echo "-----> disk-cleanup: above ${THRESHOLD}%, running full cleanup"
+  /usr/local/bin/cleanup 2>&1 | sed 's/^/       /'
+fi
+
+exit 0

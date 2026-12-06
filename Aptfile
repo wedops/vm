@@ -1,0 +1,39 @@
+# Aptfile — system dependencies for a wedops Dokku host.
+#
+# Consumed by `./server`, one package per line. Idempotent: re-running just
+# verifies everything is present. Every entry has a reason noted next to it —
+# keep this list honest, it's the source of truth for what a host needs.
+#
+# Docker is deliberately absent: the Dokku bootstrap installs and pins its own.
+# OpenSSH is too: Ubuntu's stays installed as the fallback, and `./ubuntu` builds
+# the post-quantum one from source using the "openssh build" group below.
+
+# --- core -----------------------------------------------------------------
+
+curl              # fetching installers, health checks
+wget              # the Dokku bootstrap fetches over wget
+git               # cloning this repo; Dokku's deploy transport
+ca-certificates   # TLS trust store for everything above
+jq                # JSON on the CLI (dokku --format json, gh api, curl pipelines)
+
+# --- security -------------------------------------------------------------
+
+ufw                 # host firewall — deny inbound except SSH/HTTP/HTTPS
+fail2ban            # bans repeat SSH offenders; keeps the journal readable
+unattended-upgrades # applies security patches without a human
+
+# --- operability ----------------------------------------------------------
+
+htop      # process/memory triage on a 1 GB box
+ncdu      # "what ate the disk" — the fast answer when Dokku fills the volume
+sysstat   # sar/iostat history for after-the-fact diagnosis
+
+# --- openssh build ---------------------------------------------------------
+# Kept installed so a security release is a re-run, not a dependency hunt.
+
+build-essential   # compiler + make for the portable OpenSSH build
+pkg-config        # lets OpenSSH's configure find the libraries below
+libssl-dev        # libcrypto headers (OpenSSH links Ubuntu's OpenSSL 3)
+libpam0g-dev      # PAM support, so logins go through /etc/pam.d/sshd like stock
+zlib1g-dev        # compression support
+gnupg             # verifies the release signature before anything is compiled

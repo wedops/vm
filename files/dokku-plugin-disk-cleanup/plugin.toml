@@ -1,0 +1,4 @@
+[plugin]
+description = "Prunes stale Docker images after each deploy; runs full cleanup when disk is tight"
+version = "1.0.0"
+[plugin.config]

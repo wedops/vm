@@ -1,0 +1,12 @@
+[Unit]
+Description=Reclaim disk space (Docker, journal, snap, apt)
+Documentation=file:/usr/local/bin/cleanup
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cleanup
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min

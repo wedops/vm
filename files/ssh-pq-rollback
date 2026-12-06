@@ -1,0 +1,16 @@
+#!/bin/sh
+# Managed by wedops/vm — installed to /usr/local/sbin/ssh-pq-rollback.
+#
+# Undo the post-quantum sshd: go back to Ubuntu's packaged sshd and its config
+# (/etc/ssh/sshd_config + sshd_config.d/, which wedops/vm also hardens).
+rm -f /etc/systemd/system/ssh.service.d/10-openssh-pq.conf
+systemctl daemon-reload
+if [ -f /etc/ssh-pq/.was-socket-activated ]; then
+  systemctl stop ssh.service
+  systemctl disable ssh.service
+  systemctl enable --now ssh.socket
+else
+  systemctl restart ssh.service
+fi
+logger -t ssh-pq "rolled back to Ubuntu's sshd"
+echo "Rolled back to Ubuntu's sshd ($(/usr/sbin/sshd -V 2>&1 | head -1))."
